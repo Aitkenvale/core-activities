@@ -1,5 +1,5 @@
 import { Document, Page, Text, View, StyleSheet, renderToBuffer } from "@react-pdf/renderer";
-import { and, asc, eq, exists, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, exists, gte, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { db } from "@/db/client";
 import { activityEnrollments } from "@/db/schema/activityEnrollments";
@@ -8,13 +8,26 @@ import { attendanceEvents } from "@/db/schema/attendanceEvents";
 import { attendanceRecords } from "@/db/schema/attendanceRecords";
 import { people } from "@/db/schema/people";
 import { households } from "@/db/schema/households";
+import { getRoleLabels } from "@/lib/activityRoleLabels";
 import { fitColumns, fitText, textWidth } from "@/lib/reports/pdfText";
+import type { FamilySelection } from "@/lib/reports/familySelection";
+import { YOUTH_MAX_AGE, YOUTH_MIN_AGE, YOUTH_OPTIONS, isYouth, type YouthOption } from "@/lib/reports/youth";
 
 // The kinds of class the report can cover (Children's Class and Junior Youth
 // Group), whatever ids a download asks for.
 const REPORT_CATEGORIES = ["psec", "jysep"];
 
-type ParticipantRow = { participantName: string; className: string };
+// className is the activity's name, shown in the Class (or Activity) column; "" for a
+// youth who isn't in any activity. role is what a youth is there as when that isn't a
+// participant ("Teacher", "Co-Animator", ...), shown after the name in brackets; "" for a
+// participant. It is kept apart from the name so the PDF can cut the name short and
+// still show the role.
+type ParticipantRow = { participantName: string; className: string; role: string };
+
+// The Class (or Activity) cell's text: the name, then the role in brackets if any.
+function withRole(className: string, role: string): string {
+  return role ? `${className} (${role})` : className;
+}
 
 type FamilyGroup = {
   key: string;
@@ -27,10 +40,14 @@ type FamilyGroup = {
 };
 
 export type FamilyReport = {
-  // Which kinds of class were chosen: "PSEC", "JYSEP" or "PSEC and JYSEP".
+  // What was chosen, for the title and the file name: the kinds of class ("PSEC",
+  // "JYSEP") and the youth option ("Youth in Activities", "All Youth"), such as
+  // "PSEC and JYSEP" or "PSEC and All Youth".
   label: string;
   // How many classes were chosen.
   classCount: number;
+  // The youth option chosen, if any (see lib/reports/youth.ts).
+  youth: YouthOption | null;
   groups: FamilyGroup[];
 };
 
@@ -62,15 +79,25 @@ function threeMonthsAgoIso(): string {
   return d.toISOString().slice(0, 10);
 }
 
-// Every participant in the chosen classes, grouped by household — but only
-// those who've actually attended (a real "present" mark) that specific
-// class within the last 3 months, not just anyone still enrolled. A
-// household with no address on file still gets its own group (filed under
-// "No Address"), and a participant with no household at all becomes their
-// own singleton group rather than being silently dropped or merged with
-// unrelated no-household children. A household with a child in each kind of
-// class is one group, with both children listed.
-async function getFamilyGroups(activityIds: string[]): Promise<FamilyGroup[]> {
+// One person in one activity (or in none, for a youth who isn't in any), with their
+// household's details: what the households are put together from.
+type PersonRow = {
+  householdId: string | null;
+  householdName: string | null;
+  address: string | null;
+  contactName: string | null;
+  contactMobile: string | null;
+  participantId: string;
+  participantName: string;
+  activityId: string | null;
+  className: string;
+  role: string;
+};
+
+// Every participant in the chosen classes — but only those who've actually
+// attended (a real "present" mark) that specific class within the last 3 months,
+// not just anyone still enrolled.
+async function getClassRows(activityIds: string[]): Promise<PersonRow[]> {
   const householdContacts = alias(people, "household_contacts");
   const cutoff = threeMonthsAgoIso();
 
@@ -83,6 +110,7 @@ async function getFamilyGroups(activityIds: string[]): Promise<FamilyGroup[]> {
       contactMobile: householdContacts.mobile,
       participantId: people.id,
       participantName: people.name,
+      activityId: activityInstances.id,
       className: activityInstances.name,
     })
     .from(activityEnrollments)
@@ -125,8 +153,107 @@ async function getFamilyGroups(activityIds: string[]): Promise<FamilyGroup[]> {
     )
     .orderBy(asc(people.name));
 
+  return rows.map((r) => ({ ...r, role: "" }));
+}
+
+// What a youth is in an activity as, for the Activity column: nothing for a
+// participant, otherwise the role named the way that kind of activity names it
+// (Teacher, Co-Teacher, Animator, Co-Animator, Tutor, Facilitator, Assistant). A kind
+// of activity that doesn't split the leader's role calls a co-leader by the leader's
+// name, as the Attendance screen does.
+function roleName(categoryId: string, role: "participant" | "facilitator" | "assistant"): string {
+  if (role === "participant") return "";
+  const labels = getRoleLabels(categoryId);
+  const plural = role === "assistant" && labels.showAssistants ? labels.assistant : labels.facilitator;
+  return plural.replace(/s$/, "");
+}
+
+// The youth (15 to 25, see lib/reports/youth.ts): "in-activities" is those with an
+// active place in an activity that is still running, one row per activity, with their
+// role when it isn't participant; "all" is every youth, and one who is in no activity
+// gets a single row with nothing in the Activity column. People whose record is
+// hidden, or whose household is, are left out as everywhere else in this report; so
+// is anyone with no date of birth, who can't be placed by age.
+async function getYouthRows(option: YouthOption): Promise<PersonRow[]> {
+  const householdContacts = alias(people, "household_contacts");
+
+  const candidates = (
+    await db
+      .select({
+        householdId: households.id,
+        householdName: households.name,
+        address: households.address,
+        contactName: householdContacts.name,
+        contactMobile: householdContacts.mobile,
+        participantId: people.id,
+        participantName: people.name,
+        dob: people.dob,
+      })
+      .from(people)
+      .leftJoin(households, eq(households.id, people.householdId))
+      .leftJoin(householdContacts, eq(householdContacts.id, households.contactPersonId))
+      .where(and(eq(people.hidden, false), isNotNull(people.dob), or(isNull(households.id), eq(households.hidden, false))))
+      .orderBy(asc(people.name))
+  ).filter((p) => isYouth(p.dob));
+  if (candidates.length === 0) return [];
+
+  const enrolments = await db
+    .select({
+      personId: activityEnrollments.personId,
+      role: activityEnrollments.role,
+      categoryId: activityInstances.categoryId,
+      activityId: activityInstances.id,
+      activityName: activityInstances.name,
+    })
+    .from(activityEnrollments)
+    .innerJoin(activityInstances, eq(activityInstances.id, activityEnrollments.activityInstanceId))
+    .where(
+      and(
+        inArray(activityEnrollments.personId, candidates.map((p) => p.participantId)),
+        eq(activityEnrollments.active, true),
+        eq(activityInstances.hidden, false),
+      ),
+    )
+    .orderBy(asc(activityInstances.name));
+
+  const byPerson = new Map<string, typeof enrolments>();
+  for (const e of enrolments) {
+    if (!byPerson.has(e.personId)) byPerson.set(e.personId, []);
+    byPerson.get(e.personId)!.push(e);
+  }
+
+  const rows: PersonRow[] = [];
+  for (const { dob, ...person } of candidates) {
+    void dob;
+    const mine = byPerson.get(person.participantId) ?? [];
+    if (mine.length === 0) {
+      if (option === "all") rows.push({ ...person, activityId: null, className: "", role: "" });
+      continue;
+    }
+    for (const e of mine) rows.push({ ...person, activityId: e.activityId, className: e.activityName, role: roleName(e.categoryId, e.role) });
+  }
+  return rows;
+}
+
+// The households of everyone chosen, grouped by household: the participants of the
+// ticked classes (class rows first, in the order they have always had) and then any
+// youth. The same person in the same activity from both is listed once. A household
+// with no address on file still gets its own group (filed under "No Address"), and a
+// person with no household at all becomes their own singleton group rather than being
+// silently dropped or merged with unrelated no-household people. A household with
+// children in several classes, or a youth beside them, is one group with everyone
+// listed.
+async function getFamilyGroups({ activityIds, youth }: FamilySelection): Promise<FamilyGroup[]> {
+  const rows: PersonRow[] = [];
+  if (activityIds.length > 0) rows.push(...(await getClassRows(activityIds)));
+  if (youth) rows.push(...(await getYouthRows(youth)));
+
   const groups = new Map<string, FamilyGroup>();
+  const listed = new Set<string>();
   for (const r of rows) {
+    const once = `${r.participantId}|${r.activityId ?? ""}`;
+    if (listed.has(once)) continue;
+    listed.add(once);
     const key = r.householdId ?? `person:${r.participantId}`;
     if (!groups.has(key)) {
       groups.set(key, {
@@ -139,7 +266,7 @@ async function getFamilyGroups(activityIds: string[]): Promise<FamilyGroup[]> {
         participants: [],
       });
     }
-    groups.get(key)!.participants.push({ participantName: r.participantName, className: r.className });
+    groups.get(key)!.participants.push({ participantName: r.participantName, className: r.className, role: r.role });
   }
 
   return Array.from(groups.values()).sort(
@@ -150,14 +277,24 @@ async function getFamilyGroups(activityIds: string[]): Promise<FamilyGroup[]> {
 // The report for the classes with these ids: what kinds of class they are (for the
 // title and the file name), how many, and the households. Ids that aren't a PSEC
 // or JYSEP class are ignored; none left is an error.
-export async function getFamilyReport(activityIds: string[]): Promise<FamilyReport> {
-  const classes = await db
-    .select({ categoryId: activityInstances.categoryId })
-    .from(activityInstances)
-    .where(and(inArray(activityInstances.id, activityIds), inArray(activityInstances.categoryId, REPORT_CATEGORIES)));
-  if (classes.length === 0) throw new Error("Select at least one class.");
+export async function getFamilyReport(selection: FamilySelection): Promise<FamilyReport> {
+  const { activityIds, youth } = selection;
+  const classes =
+    activityIds.length === 0
+      ? []
+      : await db
+          .select({ categoryId: activityInstances.categoryId })
+          .from(activityInstances)
+          .where(and(inArray(activityInstances.id, activityIds), inArray(activityInstances.categoryId, REPORT_CATEGORIES)));
+  if (classes.length === 0 && !youth) throw new Error(activityIds.length === 0 ? "Select at least one class or youth option." : "Select at least one class.");
   const kinds = REPORT_CATEGORIES.filter((c) => classes.some((k) => k.categoryId === c));
-  return { label: kinds.map((k) => k.toUpperCase()).join(" and "), classCount: classes.length, groups: await getFamilyGroups(activityIds) };
+  const parts = [...kinds.map((k) => k.toUpperCase()), ...(youth ? [YOUTH_OPTIONS.find((o) => o.id === youth)!.reportLabel] : [])];
+  return { label: joinLabels(parts), classCount: classes.length, youth, groups: await getFamilyGroups(selection) };
+}
+
+// "PSEC", "PSEC and JYSEP", "PSEC, JYSEP and All Youth".
+function joinLabels(parts: string[]): string {
+  return parts.length <= 1 ? (parts[0] ?? "") : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
 }
 
 function csvField(value: string | null): string {
@@ -166,12 +303,13 @@ function csvField(value: string | null): string {
 }
 
 export function familyReportCsv(report: FamilyReport): string {
-  const header = ["Suburb", "Participant", "Class", "Household", "Contact", "Mobile", "Address"];
+  const h = columnHeaders(report);
+  const header = ["Suburb", h.participant, h.className, "Household", "Contact", "Mobile", "Address"];
   const lines = [header.join(",")];
   for (const g of report.groups) {
     for (const p of g.participants) {
       lines.push(
-        [g.suburb, p.participantName, p.className, g.householdName, g.contactName ?? "", g.contactMobile ?? "", g.address ?? ""]
+        [g.suburb, p.participantName, withRole(p.className, p.role), g.householdName, g.contactName ?? "", g.contactMobile ?? "", g.address ?? ""]
           .map(csvField)
           .join(","),
       );
@@ -208,6 +346,8 @@ const CELL_PADDING = 9;
 const TABLE_WIDTH = A4_WIDTH - 2 * PAGE_PADDING - 1 - 0.5;
 // No column is squeezed below this, or below its heading.
 const MIN_COLUMN = 36;
+// The least room an activity's name is left when its role is kept whole beside it.
+const MIN_NAME_ROOM = 30;
 
 type ColumnKey = "participant" | "className" | "household" | "contact" | "mobile" | "address";
 // keep: how much a column is worth protecting when the page can't fit them all (see
@@ -223,7 +363,19 @@ const COLUMNS: { key: ColumnKey; header: string; keep: number }[] = [
   { key: "address", header: "Address", keep: 0.9 },
 ];
 
-type TableRow = Record<ColumnKey, string>;
+// The headings (in the PDF and the CSV), which change only when the report includes
+// youth: a youth may be a facilitator rather than a participant, and may be in an
+// activity that isn't a class, so "Participant" and "Class" become "Name" and
+// "Activity". A report of classes alone keeps the headings it has always had.
+type Headings = Record<ColumnKey, string>;
+function columnHeaders(report: Pick<FamilyReport, "youth">): Headings {
+  const headings = Object.fromEntries(COLUMNS.map((c) => [c.key, c.header])) as Headings;
+  return report.youth ? { ...headings, participant: "Name", className: "Activity" } : headings;
+}
+
+// classRole: the role part of the className cell (" (Co-Animator)"), or "" : kept whole
+// when the cell has to be cut short.
+type TableRow = Record<ColumnKey, string> & { classRole: string };
 type Section = { suburb: string; rows: TableRow[] };
 
 // One table row per person. The household's own details (household, contact,
@@ -238,7 +390,10 @@ export function toSections(groups: FamilyGroup[]): Section[] {
     g.participants.forEach((p, i) => {
       bySuburb.get(g.suburb)!.rows.push({
         participant: p.participantName,
-        className: p.className,
+        // A youth who isn't in any activity has nothing here (and a dash, like the
+        // household's other missing details, on the page).
+        className: withRole(p.className, p.role) || "—",
+        classRole: p.role ? ` (${p.role})` : "",
         household: i === 0 ? g.householdName : "",
         contact: i === 0 ? (g.contactName ?? "—") : "",
         mobile: i === 0 ? (g.contactMobile ?? "—") : "",
@@ -249,9 +404,9 @@ export function toSections(groups: FamilyGroup[]): Section[] {
   return Array.from(bySuburb.values());
 }
 
-export function columnWidths(sections: Section[]): number[] {
+export function columnWidths(sections: Section[], headings: Headings = columnHeaders({ youth: null })): number[] {
   const rows = sections.flatMap((s) => s.rows);
-  const heading = COLUMNS.map((c) => textWidth(c.header, HEADER_FONT) + CELL_PADDING);
+  const heading = COLUMNS.map((c) => textWidth(headings[c.key], HEADER_FONT) + CELL_PADDING);
   const needs = COLUMNS.map((c, i) => Math.max(heading[i], ...rows.map((r) => textWidth(r[c.key], CELL_FONT) + CELL_PADDING)));
   const floors = heading.map((h) => Math.max(h, MIN_COLUMN));
   return fitColumns(needs, floors, TABLE_WIDTH, COLUMNS.map((c) => c.keep));
@@ -262,16 +417,41 @@ export function columnWidths(sections: Section[]): number[] {
 // react-pdf cuts at a word and then adds its ellipsis after the line is full.
 const oneLine = { maxLines: 1, textOverflow: "ellipsis" } as const;
 
+// What the report says it covers, under its title.
+function subtitleFor(report: FamilyReport): string {
+  const parts: string[] = [];
+  if (report.classCount > 0) {
+    const classes = report.classCount === 1 ? "the selected class" : `one of the ${report.classCount} selected classes`;
+    parts.push(`a participant who’s attended ${classes} in the last 3 months`);
+  }
+  const ages = `${YOUTH_MIN_AGE}–${YOUTH_MAX_AGE}`;
+  if (report.youth === "in-activities") parts.push(`a youth (${ages}) in an activity, as a participant or facilitator`);
+  else if (report.youth === "all") parts.push(`a youth (${ages})`);
+  return `Every household with ${parts.join(", or ")}, grouped by suburb.`;
+}
+
 export async function familyReportPdf(report: FamilyReport): Promise<Buffer> {
   const sections = toSections(report.groups);
-  const widths = columnWidths(sections);
-  const classes = report.classCount === 1 ? "the selected class" : `one of the ${report.classCount} selected classes`;
+  const headings = columnHeaders(report);
+  const widths = columnWidths(sections, headings);
+
+  // A cell's text, cut to its column. When the Activity cell has a role, the role is kept
+  // whole and the activity's name is what gives way ("Aitkenvale — Thurs… (Co-Animator)"),
+  // so long as the name keeps a few letters; otherwise it is cut like any other.
+  const cellText = (row: TableRow, key: ColumnKey, i: number) => {
+    const room = widths[i] - CELL_PADDING;
+    const full = row[key];
+    if (key !== "className" || !row.classRole || textWidth(full, CELL_FONT) <= room) return fitText(full, room, CELL_FONT);
+    const nameRoom = room - textWidth(row.classRole, CELL_FONT);
+    if (nameRoom < MIN_NAME_ROOM) return fitText(full, room, CELL_FONT);
+    return fitText(full.slice(0, full.length - row.classRole.length), nameRoom, CELL_FONT) + row.classRole;
+  };
 
   const personRow = (row: TableRow, key: number) => (
     <View key={key} style={styles.row} wrap={false}>
       {COLUMNS.map((c, i) => (
         <Text key={c.key} style={{ ...styles.cell, width: widths[i], ...oneLine }}>
-          {fitText(row[c.key], widths[i] - CELL_PADDING, CELL_FONT)}
+          {cellText(row, c.key, i)}
         </Text>
       ))}
     </View>
@@ -281,13 +461,11 @@ export async function familyReportPdf(report: FamilyReport): Promise<Buffer> {
     <Document>
       <Page size="A4" style={styles.page}>
         <Text style={styles.title}>{report.label} Family Visit Planner</Text>
-        <Text style={styles.subtitle}>
-          Every household with a participant who&rsquo;s attended {classes} in the last 3 months, grouped by suburb.
-        </Text>
+        <Text style={styles.subtitle}>{subtitleFor(report)}</Text>
         <View style={styles.row} fixed>
           {COLUMNS.map((c, i) => (
             <Text key={c.key} style={{ ...styles.headerCell, width: widths[i], ...oneLine }}>
-              {c.header}
+              {headings[c.key]}
             </Text>
           ))}
         </View>
