@@ -61,7 +61,7 @@ export function SchoolAttendancePicker({ options }: { options: SchoolActivityOpt
       <p style={{ fontSize: "0.85rem", color: "var(--muted)", marginBottom: "var(--space-5)" }}>
         Select which PSEC/JYSEP activities to include — generates an Excel file with one row per active participant
         (Participant Name, Household Name, Household Contact Full Name, Class Name), for informing schools
-        who&rsquo;s attending.
+        who&rsquo;s attending. A child in more than one of the chosen classes is still one row, with each class named.
       </p>
 
       {groups.length === 0 ? (

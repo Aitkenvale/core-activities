@@ -17,16 +17,25 @@ import { YOUTH_MAX_AGE, YOUTH_MIN_AGE, YOUTH_OPTIONS, isYouth, type YouthOption 
 // Group), whatever ids a download asks for.
 const REPORT_CATEGORIES = ["psec", "jysep"];
 
-// className is the activity's name, shown in the Class (or Activity) column; "" for a
-// youth who isn't in any activity. role is what a youth is there as when that isn't a
-// participant ("Teacher", "Co-Animator", ...), shown after the name in brackets; "" for a
-// participant. It is kept apart from the name so the PDF can cut the name short and
-// still show the role.
-type ParticipantRow = { participantName: string; className: string; role: string };
+// One activity a person is in: its name, and what they are there as when that isn't a
+// participant ("Teacher", "Co-Animator", ...), shown after the name in brackets (role is
+// "" for a participant). Kept apart so the PDF can cut the name short and still show the
+// role.
+type ActivityEntry = { id: string; name: string; role: string };
 
-// The Class (or Activity) cell's text: the name, then the role in brackets if any.
-function withRole(className: string, role: string): string {
-  return role ? `${className} (${role})` : className;
+// A person, listed once however many activities they are in: all of them are here
+// (none, for a youth who isn't in any).
+type ParticipantRow = { personId: string; participantName: string; activities: ActivityEntry[] };
+
+// An activity as the Class (or Activity) column writes it: the name, then the role in
+// brackets if there is one.
+function withRole(name: string, role: string): string {
+  return role ? `${name} (${role})` : name;
+}
+
+// All of a person's activities, for the spreadsheet: "Youth Movement; Warili St (Teacher)".
+function activitiesText(activities: ActivityEntry[]): string {
+  return activities.map((a) => withRole(a.name, a.role)).join("; ");
 }
 
 type FamilyGroup = {
@@ -236,8 +245,9 @@ async function getYouthRows(option: YouthOption): Promise<PersonRow[]> {
 }
 
 // The households of everyone chosen, grouped by household: the participants of the
-// ticked classes (class rows first, in the order they have always had) and then any
-// youth. The same person in the same activity from both is listed once. A household
+// ticked classes (in the order they have always had) and then any youth. Every person
+// is listed ONCE, with all the activities they are in (however many, and whichever of
+// the two sources they came from), not once for each. A household
 // with no address on file still gets its own group (filed under "No Address"), and a
 // person with no household at all becomes their own singleton group rather than being
 // silently dropped or merged with unrelated no-household people. A household with
@@ -249,11 +259,8 @@ async function getFamilyGroups({ activityIds, youth }: FamilySelection): Promise
   if (youth) rows.push(...(await getYouthRows(youth)));
 
   const groups = new Map<string, FamilyGroup>();
-  const listed = new Set<string>();
+  const listed = new Map<string, ParticipantRow>();
   for (const r of rows) {
-    const once = `${r.participantId}|${r.activityId ?? ""}`;
-    if (listed.has(once)) continue;
-    listed.add(once);
     const key = r.householdId ?? `person:${r.participantId}`;
     if (!groups.has(key)) {
       groups.set(key, {
@@ -266,7 +273,19 @@ async function getFamilyGroups({ activityIds, youth }: FamilySelection): Promise
         participants: [],
       });
     }
-    groups.get(key)!.participants.push({ participantName: r.participantName, className: r.className, role: r.role });
+    let person = listed.get(r.participantId);
+    if (!person) {
+      person = { personId: r.participantId, participantName: r.participantName, activities: [] };
+      listed.set(r.participantId, person);
+      groups.get(key)!.participants.push(person);
+    }
+    if (r.activityId && !person.activities.some((a) => a.id === r.activityId)) {
+      person.activities.push({ id: r.activityId, name: r.className, role: r.role });
+    }
+  }
+  // A person's activities in a fixed order, by name, whichever order the database gave them.
+  for (const person of listed.values()) {
+    person.activities.sort((a, b) => a.name.localeCompare(b.name, "en-AU") || a.role.localeCompare(b.role, "en-AU"));
   }
 
   return Array.from(groups.values()).sort(
@@ -309,7 +328,7 @@ export function familyReportCsv(report: FamilyReport): string {
   for (const g of report.groups) {
     for (const p of g.participants) {
       lines.push(
-        [g.suburb, p.participantName, withRole(p.className, p.role), g.householdName, g.contactName ?? "", g.contactMobile ?? "", g.address ?? ""]
+        [g.suburb, p.participantName, activitiesText(p.activities), g.householdName, g.contactName ?? "", g.contactMobile ?? "", g.address ?? ""]
           .map(csvField)
           .join(","),
       );
@@ -373,10 +392,47 @@ function columnHeaders(report: Pick<FamilyReport, "youth">): Headings {
   return report.youth ? { ...headings, participant: "Name", className: "Activity" } : headings;
 }
 
-// classRole: the role part of the className cell (" (Co-Animator)"), or "" : kept whole
-// when the cell has to be cut short.
-type TableRow = Record<ColumnKey, string> & { classRole: string };
+// items: the person's activities, from which the Activity cell is fitted to its column.
+type TableRow = Record<ColumnKey, string> & { items: ActivityEntry[] };
 type Section = { suburb: string; rows: TableRow[] };
+
+// The Activity cell at its most compact: the first activity and how many others there
+// are, or a dash for none. The column's width is worked out from this, so a person in
+// several activities doesn't widen the column beyond its longest single activity.
+function collapsedActivities(items: ActivityEntry[]): string {
+  if (items.length === 0) return "—";
+  const first = withRole(items[0].name, items[0].role);
+  return items.length > 1 ? `${first} +${items.length - 1} more` : first;
+}
+
+// The Activity cell's text for a column with `room` points of text width. All of the
+// person's activities if they fit ("Youth Movement; Study Circle"); if not, as many
+// whole ones as do, then how many more there are ("Junior Youth Group (Animator) +1
+// more"); and if even the first is too long, its name is shortened while its role and
+// the "+N more" stay whole ("Aitkenvale — Thurs… (Co-Animator) +1 more"), so long as the
+// name keeps a few letters. A person in no activity has a dash. The spreadsheet always
+// has every activity in full.
+export function fitActivities(items: ActivityEntry[], room: number, fontSize = CELL_FONT): string {
+  if (items.length === 0) return "—";
+  const texts = items.map((a) => withRole(a.name, a.role));
+  const width = (s: string) => textWidth(s, fontSize);
+  const full = texts.join("; ");
+  if (width(full) <= room) return full;
+  for (let shown = items.length - 1; shown >= 1; shown--) {
+    const text = `${texts.slice(0, shown).join("; ")} +${items.length - shown} more`;
+    if (width(text) <= room) return text;
+  }
+  const first = items[0];
+  const more = items.length > 1 ? ` +${items.length - 1} more` : "";
+  const tail = `${first.role ? ` (${first.role})` : ""}${more}`;
+  const nameRoom = room - width(tail);
+  if (nameRoom >= MIN_NAME_ROOM) return fitText(first.name, nameRoom, fontSize) + tail;
+  // No room for a few letters of the name beside its role: keep the count and cut the
+  // first activity as a whole. (Only in a column far narrower than this report gives it.)
+  const wholeRoom = room - width(more);
+  if (more && wholeRoom >= MIN_NAME_ROOM) return fitText(texts[0], wholeRoom, fontSize) + more;
+  return fitText(`${texts[0]}${more}`, room, fontSize);
+}
 
 // One table row per person. The household's own details (household, contact,
 // mobile, address) are on the first row of its people only.
@@ -390,10 +446,10 @@ export function toSections(groups: FamilyGroup[]): Section[] {
     g.participants.forEach((p, i) => {
       bySuburb.get(g.suburb)!.rows.push({
         participant: p.participantName,
-        // A youth who isn't in any activity has nothing here (and a dash, like the
-        // household's other missing details, on the page).
-        className: withRole(p.className, p.role) || "—",
-        classRole: p.role ? ` (${p.role})` : "",
+        // What the column's width is worked out from (see collapsedActivities); the cell
+        // itself is fitted to that width later (fitActivities).
+        className: collapsedActivities(p.activities),
+        items: p.activities,
         household: i === 0 ? g.householdName : "",
         contact: i === 0 ? (g.contactName ?? "—") : "",
         mobile: i === 0 ? (g.contactMobile ?? "—") : "",
@@ -435,17 +491,10 @@ export async function familyReportPdf(report: FamilyReport): Promise<Buffer> {
   const headings = columnHeaders(report);
   const widths = columnWidths(sections, headings);
 
-  // A cell's text, cut to its column. When the Activity cell has a role, the role is kept
-  // whole and the activity's name is what gives way ("Aitkenvale — Thurs… (Co-Animator)"),
-  // so long as the name keeps a few letters; otherwise it is cut like any other.
-  const cellText = (row: TableRow, key: ColumnKey, i: number) => {
-    const room = widths[i] - CELL_PADDING;
-    const full = row[key];
-    if (key !== "className" || !row.classRole || textWidth(full, CELL_FONT) <= room) return fitText(full, room, CELL_FONT);
-    const nameRoom = room - textWidth(row.classRole, CELL_FONT);
-    if (nameRoom < MIN_NAME_ROOM) return fitText(full, room, CELL_FONT);
-    return fitText(full.slice(0, full.length - row.classRole.length), nameRoom, CELL_FONT) + row.classRole;
-  };
+  // A cell's text, cut to its column. The Activity cell is fitted on its own terms (see
+  // fitActivities); the others are simply cut short with an ellipsis.
+  const cellText = (row: TableRow, key: ColumnKey, i: number) =>
+    key === "className" ? fitActivities(row.items, widths[i] - CELL_PADDING) : fitText(row[key], widths[i] - CELL_PADDING, CELL_FONT);
 
   const personRow = (row: TableRow, key: number) => (
     <View key={key} style={styles.row} wrap={false}>

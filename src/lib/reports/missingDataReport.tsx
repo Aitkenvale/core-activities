@@ -14,6 +14,9 @@ import { calculateAge } from "@/lib/category";
 type PersonRow = {
   personName: string;
   missing: string[];
+  // The other activities this person qualifies for, which they are NOT listed under:
+  // a person appears once in the report, under the first activity.
+  alsoIn: string[];
 };
 
 type ActivityGroup = {
@@ -60,8 +63,9 @@ function missingFieldsFor(row: {
 // instead of >=1. Every category is included (not just PSEC/JYSEP), grouped
 // by category then activity, and only people missing at least one of the 5
 // essential fields are kept. Under-4s are excluded entirely (see the age
-// check in the loop below).
-async function getMissingDataGroups(): Promise<CategoryGroup[]> {
+// check in the loop below). A person who qualifies in more than one activity is listed
+// once, under the first (in the report's order), with the others named alongside.
+export async function getMissingDataGroups(): Promise<CategoryGroup[]> {
   const householdContacts = alias(people, "household_contacts");
   const cutoff = fourWeeksAgoIso();
 
@@ -82,6 +86,7 @@ async function getMissingDataGroups(): Promise<CategoryGroup[]> {
       categoryLabel: activityCategories.label,
       categorySortOrder: activityCategories.sortOrder,
       activityName: activityInstances.name,
+      personId: people.id,
       personName: people.name,
       dob: people.dob,
       regoYear: people.regoYear,
@@ -109,6 +114,7 @@ async function getMissingDataGroups(): Promise<CategoryGroup[]> {
     .orderBy(asc(activityCategories.sortOrder), asc(activityInstances.name), asc(people.name));
 
   const categories = new Map<string, CategoryGroup>();
+  const listed = new Map<string, PersonRow>();
   for (const r of rows) {
     // Too young for this report's essential-info checks to be meaningful
     // yet (rego/household paperwork for a toddler isn't the same urgency as
@@ -119,6 +125,14 @@ async function getMissingDataGroups(): Promise<CategoryGroup[]> {
     const missing = missingFieldsFor({ ...r, name: r.personName });
     if (missing.length === 0) continue;
 
+    // Already listed under an earlier activity: say so there, rather than listing them
+    // (and what they are missing) again.
+    const already = listed.get(r.personId);
+    if (already) {
+      already.alsoIn.push(r.activityName);
+      continue;
+    }
+
     if (!categories.has(r.categoryLabel)) categories.set(r.categoryLabel, { categoryLabel: r.categoryLabel, activities: [] });
     const category = categories.get(r.categoryLabel)!;
 
@@ -127,7 +141,9 @@ async function getMissingDataGroups(): Promise<CategoryGroup[]> {
       activity = { activityName: r.activityName, people: [] };
       category.activities.push(activity);
     }
-    activity.people.push({ personName: r.personName, missing });
+    const person: PersonRow = { personName: r.personName, missing, alsoIn: [] };
+    listed.set(r.personId, person);
+    activity.people.push(person);
   }
 
   return Array.from(categories.values());
@@ -142,6 +158,7 @@ const styles = StyleSheet.create({
   row: { flexDirection: "row", borderBottom: "0.5pt solid #D9C9A8", padding: "3pt 5pt" },
   name: { width: 160 },
   missing: { flex: 1, color: "#8A3B2A" },
+  alsoIn: { color: "#6B4C2A" },
   empty: { fontSize: 10, color: "#6B4C2A", marginTop: 20 },
 });
 
@@ -154,9 +171,9 @@ export async function generateMissingDataReportPdf(): Promise<Buffer> {
       <Page size="A4" style={styles.page}>
         <Text style={styles.title}>Missing Data Report</Text>
         <Text style={styles.subtitle}>
-          Current participants aged 4+ who&rsquo;ve attended twice or more in the last 4 weeks, grouped by activity,
-          with any missing essential information (surname, rego, household, household contact, household contact
-          mobile).
+          Current participants aged 4+ who&rsquo;ve attended twice or more in the last 4 weeks, grouped by activity
+          (someone in more than one is listed once, under the first, with the others noted), with any missing
+          essential information (surname, rego, household, household contact, household contact mobile).
         </Text>
         {totalPeople === 0 && <Text style={styles.empty}>Nothing missing — every recently-active participant is fully on file.</Text>}
         {groups.map((category) => (
@@ -168,7 +185,10 @@ export async function generateMissingDataReportPdf(): Promise<Buffer> {
                 {activity.people.map((p, i) => (
                   <View key={i} style={styles.row}>
                     <Text style={styles.name}>{p.personName}</Text>
-                    <Text style={styles.missing}>Missing: {p.missing.join(", ")}</Text>
+                    <Text style={styles.missing}>
+                      Missing: {p.missing.join(", ")}
+                      {p.alsoIn.length > 0 && <Text style={styles.alsoIn}>{`   (also in ${p.alsoIn.join(", ")})`}</Text>}
+                    </Text>
                   </View>
                 ))}
               </View>

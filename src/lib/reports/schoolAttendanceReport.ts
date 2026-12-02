@@ -26,13 +26,33 @@ export async function getSchoolActivityOptions(): Promise<SchoolActivityOption[]
   return rows.map((r) => ({ ...r, categoryLabel: categoryLabel[r.categoryId] ?? r.categoryId.toUpperCase() }));
 }
 
-type RosterRow = { participantName: string; householdName: string | null; contactFullName: string | null; className: string };
+type RosterRow = { personId: string; participantName: string; householdName: string | null; contactFullName: string | null; className: string };
+
+// One row for each child, however many of the chosen classes they are in: their classes
+// named together in alphabetical order, and the children listed class by class (by the
+// first class they are in), then by name.
+export function mergeByPerson(rows: RosterRow[]): { participantName: string; householdName: string | null; contactFullName: string | null; className: string }[] {
+  const byPerson = new Map<string, { participantName: string; householdName: string | null; contactFullName: string | null; classNames: string[] }>();
+  for (const r of rows) {
+    let person = byPerson.get(r.personId);
+    if (!person) {
+      person = { participantName: r.participantName, householdName: r.householdName, contactFullName: r.contactFullName, classNames: [] };
+      byPerson.set(r.personId, person);
+    }
+    if (!person.classNames.includes(r.className)) person.classNames.push(r.className);
+  }
+  return [...byPerson.values()]
+    .map((p) => ({ participantName: p.participantName, householdName: p.householdName, contactFullName: p.contactFullName, classNames: [...p.classNames].sort((a, b) => a.localeCompare(b)) }))
+    .sort((a, b) => a.classNames[0].localeCompare(b.classNames[0]) || a.participantName.localeCompare(b.participantName))
+    .map(({ classNames, ...rest }) => ({ ...rest, className: classNames.join("; ") }));
+}
 
 async function getActivityRoster(activityId: string, className: string): Promise<RosterRow[]> {
   const householdContacts = alias(people, "household_contacts");
 
   const roster = await db
     .select({
+      personId: people.id,
       name: people.name,
       preferredName: people.preferredName,
       householdName: households.name,
@@ -56,6 +76,7 @@ async function getActivityRoster(activityId: string, className: string): Promise
   // have one — a school report should read the way the child is actually
   // known day to day, not their full legal name.
   return roster.map((r) => ({
+    personId: r.personId,
     participantName: r.preferredName || r.name,
     householdName: r.householdName,
     contactFullName: r.contactFullName,
@@ -66,7 +87,9 @@ async function getActivityRoster(activityId: string, className: string): Promise
 // A flat spreadsheet, not a page-per-class PDF — every active participant
 // across every selected activity as one row, with the class name as its own
 // column so it can be sorted/filtered the same way a school would want to
-// work with it (rather than flipping between PDF pages).
+// work with it (rather than flipping between PDF pages). A child who is in more
+// than one of the chosen classes is still ONE row, with every class named in the
+// class column ("Class A; Class B"), not a row for each.
 export async function generateSchoolAttendanceReportXlsx(activityIds: string[]): Promise<Buffer> {
   if (activityIds.length === 0) throw new Error("Select at least one activity.");
 
@@ -76,7 +99,7 @@ export async function generateSchoolAttendanceReportXlsx(activityIds: string[]):
   if (selected.length === 0) throw new Error("None of the selected activities could be found.");
 
   const rosters = await Promise.all(selected.map((a) => getActivityRoster(a.id, a.name)));
-  const rows = rosters.flat().sort((a, b) => a.className.localeCompare(b.className) || a.participantName.localeCompare(b.participantName));
+  const rows = mergeByPerson(rosters.flat());
 
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet("Attendance for Schools");
